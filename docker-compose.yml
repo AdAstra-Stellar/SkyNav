@@ -1,0 +1,170 @@
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.2
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+      - --rpc-addr
+      - redpanda:33145
+      - --advertise-rpc-addr
+      - redpanda:33145
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --check=false
+    ports:
+      - "127.0.0.1:19092:19092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info", "--brokers=localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 15s
+
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-skynav}
+      POSTGRES_USER: ${POSTGRES_USER:-skynav}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skynav_local_only}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 20s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-skynav}
+      POSTGRES_USER: ${POSTGRES_USER:-skynav}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skynav_local_only}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "skynav.db_migrate"]
+    restart: "no"
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-skynav}
+      POSTGRES_USER: ${POSTGRES_USER:-skynav}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skynav_local_only}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      OPEN_SKY_CLIENT_ID: ${OPEN_SKY_CLIENT_ID:-}
+      OPEN_SKY_CLIENT_SECRET: ${OPEN_SKY_CLIENT_SECRET:-}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    command: ["python", "-m", "skynav.ingestion.worker"]
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+  adsb_collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      ADSB_LOL_API_KEY: ${ADSB_LOL_API_KEY:-}
+      ADSB_POLL_SECONDS: ${ADSB_POLL_SECONDS:-240}
+    depends_on:
+      worker:
+        condition: service_started
+      redpanda:
+        condition: service_healthy
+    command: ["python", "-m", "skynav.ingestion.adsb_collector"]
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+  weather_collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      WEATHER_POLL_SECONDS: ${WEATHER_POLL_SECONDS:-1800}
+    depends_on:
+      worker:
+        condition: service_started
+      redpanda:
+        condition: service_healthy
+    command: ["python", "-m", "skynav.ingestion.weather_collector"]
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+  bootstrap:
+    profiles: ["historical"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-skynav}
+      POSTGRES_USER: ${POSTGRES_USER:-skynav}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skynav_local_only}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      OPEN_SKY_CLIENT_ID: ${OPEN_SKY_CLIENT_ID:-}
+      OPEN_SKY_CLIENT_SECRET: ${OPEN_SKY_CLIENT_SECRET:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+    command: ["python", "-m", "skynav.ingestion.bootstrap"]
+    restart: "no"
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-skynav}
+      POSTGRES_USER: ${POSTGRES_USER:-skynav}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skynav_local_only}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8502:8501"
+
+volumes:
+  postgres_data:
+  redpanda_data:
